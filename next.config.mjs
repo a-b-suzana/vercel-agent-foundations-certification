@@ -1,3 +1,5 @@
+import { withWorkflow } from "workflow/next";
+
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   serverExternalPackages: ["@vercel/oidc"],
@@ -15,4 +17,5 @@ const nextConfig = {
   },
 };
 
-export default nextConfig;
+// withWorkflow enables the "use workflow" / "use step" directives.
+export default withWorkflow(nextConfig);

@@ -1,13 +1,46 @@
 /**
- * This is where we'll add a route for resuming a stream for an agent chat.
+ * Reconnects to the stream of an existing shopping chat run, so a refresh or a
+ * dropped connection resumes the same response without starting the work again.
  *
- * During the workshop you will wire this up in the Workflows chapter.
- *
- * Workshop docs: https://ship-sf-agent-foundations-docs.vercel.app/docs/workflow
+ * The durable stream stores raw model-call parts, while the client counts UI
+ * chunks. So we always replay the raw stream from index 0 and let the
+ * transform skip the chunks the client already has (`uiStartIndex`). That is
+ * what prevents duplicate output.
  */
+import { createModelCallToUIChunkTransform } from "@ai-sdk/workflow";
+import { createUIMessageStreamResponse } from "ai";
+import { getRun } from "workflow/api";
 
-export const POST = async () =>
-  new Response(
-    "Not implemented yet — finish the Workflows workshop step to enable this route.",
-    { status: 501 },
+// Run ids come from the server. Accept only the expected shape.
+const RUN_ID = /^[A-Za-z0-9_-]{6,128}$/;
+
+function badRequest(message: string, status = 400) {
+  return Response.json(
+    { success: false, error: { code: status === 404 ? "NOT_FOUND" : "BAD_REQUEST", message } },
+    { status },
   );
+}
+
+export async function GET(
+  request: Request,
+  { params }: { params: Promise<{ id: string }> },
+) {
+  const { id } = await params;
+  if (!RUN_ID.test(id)) return badRequest("Chat stream not found.", 404);
+
+  const raw = new URL(request.url).searchParams.get("startIndex") ?? "0";
+  const startIndex = Number(raw);
+  if (!Number.isSafeInteger(startIndex) || startIndex < 0) {
+    return badRequest("startIndex must be a non-negative whole number.");
+  }
+
+  const run = getRun(id);
+  const stream = run
+    .getReadable({ startIndex: 0 })
+    .pipeThrough(createModelCallToUIChunkTransform({ uiStartIndex: startIndex }));
+
+  return createUIMessageStreamResponse({
+    stream,
+    headers: { "x-workflow-run-id": id },
+  });
+}
