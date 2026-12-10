@@ -186,6 +186,15 @@ export function AgentChat() {
           {error ? (
             <ToolProblem message="The shopping assistant could not reply. Check your connection and try again." />
           ) : null}
+
+          {/* The gateway can end a turn with no text and no tool output (for example
+              when the model call fails). Say so instead of showing nothing. */}
+          {!busy &&
+          !error &&
+          messages.length > 0 &&
+          messages.at(-1)?.role === "user" ? (
+            <ToolProblem message="The shopping assistant did not reply this time. Please send your question again." />
+          ) : null}
         </ConversationContent>
         <ConversationScrollButton />
       </Conversation>
