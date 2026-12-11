@@ -61,7 +61,21 @@ export const adminAgentTools = {
       command: z.string().min(1).max(4000).describe("The bash command to run."),
       purpose: z.string().min(3).max(200).describe("One short line saying what this calculates, shown to the employee."),
     }),
-    execute: async ({ command }) => runAdminCommand(command),
+    execute: async ({ command }) => {
+      const result = await runAdminCommand(command);
+      // A missing data file is the one failure the agent can fix itself: say exactly that.
+      if (
+        result.ok &&
+        result.exitCode !== 0 &&
+        /ENOENT|No such file or directory/i.test(`${result.stderr}\n${result.stdout}`)
+      ) {
+        return {
+          ...result,
+          hint: "A data file was missing. Call the matching read tool first (tickets, returns, stock or sales), wait for its result, then run this command again.",
+        };
+      }
+      return result;
+    },
   }),
 
   saveMemory: tool({

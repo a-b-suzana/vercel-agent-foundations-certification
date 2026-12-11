@@ -43,6 +43,7 @@ import { Button } from "@/components/ui/button";
 import type { UIMessage } from "ai";
 
 const RUN_KEY = "shop-chat-run-id";
+const PENDING_KEY = "shop-chat-pending-question";
 const SUGGESTIONS = [
   "Show me everything you sell",
   "What categories do you have?",
@@ -65,6 +66,24 @@ function setRunId(id: string | null) {
     else window.sessionStorage.removeItem(RUN_KEY);
   } catch {
     // ignore: the chat still works without recovery
+  }
+}
+
+/** The question a run is answering, kept so a refresh shows it next to the reply. */
+function getPendingQuestion(): string | undefined {
+  try {
+    return window.sessionStorage.getItem(PENDING_KEY) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function setPendingQuestion(text: string | null) {
+  try {
+    if (text) window.sessionStorage.setItem(PENDING_KEY, text);
+    else window.sessionStorage.removeItem(PENDING_KEY);
+  } catch {
+    // ignore: best-effort
   }
 }
 
@@ -118,7 +137,10 @@ export function AgentChat() {
         const id = response.headers.get("x-workflow-run-id");
         if (id) setRunId(id);
       },
-      onChatEnd: () => setRunId(null),
+      onChatEnd: () => {
+        setRunId(null);
+        setPendingQuestion(null);
+      },
       prepareReconnectToStreamRequest: ({ api: _api, ...rest }) => {
         const runId = getRunId();
         if (!runId) throw new Error("No chat run to reconnect to.");
@@ -128,17 +150,27 @@ export function AgentChat() {
   }
 
   const resumeOnMount = useMemo(() => Boolean(getRunId()), []);
+  // After a refresh the stream replays only the reply, so show the question that
+  // started it first. Taken once at mount.
+  const restoredQuestion = useMemo(() => (resumeOnMount ? getPendingQuestion() : undefined), [resumeOnMount]);
 
-  const { messages, setMessages, sendMessage, status, stop, error } = useChat({
+  const { messages: liveMessages, setMessages, sendMessage, status, stop, error } = useChat({
     transport: transport.current,
     resume: resumeOnMount,
   });
+  const messages: UIMessage[] = restoredQuestion
+    ? [
+        { id: "restored-question", role: "user", parts: [{ type: "text", text: restoredQuestion }] },
+        ...liveMessages,
+      ]
+    : liveMessages;
 
   const busy = status === "submitted" || status === "streaming";
 
   const send = (text: string) => {
     const trimmed = text.trim();
     if (!trimmed || busy) return;
+    setPendingQuestion(trimmed);
     sendMessage({ text: trimmed });
     setInput("");
   };
@@ -234,7 +266,9 @@ export function AgentChat() {
               size="sm"
               onClick={() => {
                 setRunId(null);
+                setPendingQuestion(null);
                 setMessages([]);
+                window.location.reload();
               }}
             >
               Start a new chat
