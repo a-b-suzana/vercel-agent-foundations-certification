@@ -135,6 +135,14 @@ async function searchProductsStep(input: {
         "Call getAllCategories to get the valid category slugs, then search again.",
       );
     }
+    if (err instanceof ApiRequestError && err.status === 404) {
+      // The store answered: nothing matches. This is a result, not an outage.
+      return failure(
+        "not_found",
+        "No products matched that search.",
+        "Say so plainly and offer to browse the full catalog or another category.",
+      );
+    }
     throw new FatalError("Product search failed.");
   }
 }
