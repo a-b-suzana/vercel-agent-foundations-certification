@@ -13,7 +13,8 @@
  */
 import { Sandbox } from "@vercel/sandbox";
 
-const SANDBOX_NAME = "shipshop-admin-memory";
+// Override with ADMIN_SANDBOX_NAME to test against a brand-new sandbox; defaults to the production name.
+const SANDBOX_NAME = process.env.ADMIN_SANDBOX_NAME?.trim() || "shipshop-admin-memory";
 export const MEMORY_PATH = "memory.md";
 export const MEMORY_MAX_CHARS = 8000;
 const COMMAND_TIMEOUT_MS = 20_000;
