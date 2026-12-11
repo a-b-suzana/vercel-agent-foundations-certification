@@ -12,6 +12,7 @@
  * Server-only.
  */
 import { Sandbox } from "@vercel/sandbox";
+import { describeFailure } from "@/lib/admin-output-check";
 
 // Override with ADMIN_SANDBOX_NAME to test against a brand-new sandbox; defaults to the production name.
 const SANDBOX_NAME = process.env.ADMIN_SANDBOX_NAME?.trim() || "shipshop-admin-memory";
@@ -58,6 +59,39 @@ function clip(text: string): { text: string; truncated: boolean } {
     : { text, truncated: false };
 }
 
+/**
+ * Run a Node.js script in the admin sandbox without any shell quoting: the
+ * code is written to a file and run with `node <file>`. This avoids bash
+ * mangling quotes, backticks and parentheses inside `node -e "..."`.
+ */
+export async function runAdminScript(script: string): Promise<BashResult> {
+  "use step";
+  try {
+    const sbx = await getAdminSandbox();
+    const file = `scripts/calc-${Date.now()}-${Math.floor(Math.random() * 1e6)}.mjs`;
+    await sbx.runCommand({ cmd: "mkdir", args: ["-p", "scripts"], timeoutMs: 10_000 });
+    await sbx.writeFiles([{ path: file, content: Buffer.from(script) }]);
+    const result = await sbx.runCommand({ cmd: "node", args: [file], timeoutMs: COMMAND_TIMEOUT_MS });
+    const out = clip(await result.stdout());
+    const err = clip(await result.stderr());
+    if (result.exitCode !== 0) {
+      console.warn(`[admin-sandbox] script failed ${describeFailure(result.exitCode, err.text)}`);
+    }
+    return {
+      ok: true,
+      exitCode: result.exitCode,
+      stdout: out.text,
+      stderr: err.text,
+      truncated: out.truncated || err.truncated,
+    };
+  } catch (error) {
+    console.error(
+      `[admin-sandbox] could not run a script: ${error instanceof Error ? error.name : "unknown error"}`,
+    );
+    return { ok: false, error: "The admin sandbox could not run that script right now." };
+  }
+}
+
 /** Run one command in the admin sandbox. Used by the bash tool. */
 export async function runAdminCommand(cmd: string, cwd?: string): Promise<BashResult> {
   "use step";
@@ -71,6 +105,10 @@ export async function runAdminCommand(cmd: string, cwd?: string): Promise<BashRe
     });
     const out = clip(await result.stdout());
     const err = clip(await result.stderr());
+    if (result.exitCode !== 0) {
+      // Server-side only: exit code and the first error line, never the command or the data.
+      console.warn(`[admin-sandbox] command failed ${describeFailure(result.exitCode, err.text)}`);
+    }
     return {
       ok: true,
       exitCode: result.exitCode,
@@ -78,7 +116,10 @@ export async function runAdminCommand(cmd: string, cwd?: string): Promise<BashRe
       stderr: err.text,
       truncated: out.truncated || err.truncated,
     };
-  } catch {
+  } catch (error) {
+    console.error(
+      `[admin-sandbox] could not run a command: ${error instanceof Error ? error.name : "unknown error"}`,
+    );
     return { ok: false, error: "The admin sandbox could not run that command right now." };
   }
 }

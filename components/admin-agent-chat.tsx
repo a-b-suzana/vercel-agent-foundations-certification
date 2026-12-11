@@ -99,12 +99,14 @@ function ToolPartView({ part }: { part: ToolPart }) {
   }
 
   if (name === "bash") {
-    const command = typeof input?.command === "string" ? input.command : undefined;
+    const code = typeof input?.code === "string" ? input.code : undefined;
+    const command = code === undefined ? undefined : input?.language === "node" ? `node <script>\n${code}` : code;
     const purpose = typeof input?.purpose === "string" ? input.purpose : undefined;
     const stdout = typeof out?.stdout === "string" ? out.stdout : "";
     const stderr = typeof out?.stderr === "string" ? out.stderr : "";
     const exit = typeof out?.exitCode === "number" ? out.exitCode : undefined;
-    const failedRun = status === "done" && exit !== undefined && exit !== 0;
+    const warning = typeof out?.warning === "string" ? out.warning : undefined;
+    const failedRun = status === "done" && ((exit !== undefined && exit !== 0) || Boolean(warning));
     return (
       <ToolActivity
         name={name}
@@ -115,11 +117,13 @@ function ToolPartView({ part }: { part: ToolPart }) {
           .filter(Boolean)
           .join("\n")}
         error={
-          status === "failed" && typeof out?.error === "string"
-            ? out.error
-            : part.state === "output-error"
-              ? "The command could not be run."
-              : undefined
+          warning
+            ? "The output looked invalid (NaN, undefined or Infinity), so the assistant was told not to use it."
+            : status === "failed" && typeof out?.error === "string"
+              ? out.error
+              : part.state === "output-error"
+                ? "The command could not be run."
+                : undefined
         }
       />
     );

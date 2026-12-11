@@ -12,7 +12,8 @@
 import { tool } from "ai";
 import { z } from "zod";
 import { adminTools } from "@/lib/admin-tools";
-import { appendMemory, runAdminCommand, saveDataset } from "@/lib/admin-sandbox";
+import { suspiciousOutputWarning } from "@/lib/admin-output-check";
+import { appendMemory, runAdminCommand, runAdminScript, saveDataset } from "@/lib/admin-sandbox";
 
 type Executable = { execute?: (input: never, options: never) => unknown };
 
@@ -54,15 +55,34 @@ export const adminAgentTools = {
       "Run a bash command in the admin sandbox to calculate on saved store data. " +
       "Use it for ALL arithmetic, totals, rates, rankings and joins: never calculate in your head. " +
       "The sandbox has no internet. The back-office tools save their results as JSON files in data/ " +
-      "(tickets.json, returns.json, stock.json, sales.json) after each call, and `node` and `jq`-style " +
-      "processing with node -e works. Prices and refunds are integer cents. " +
-      "Print the final numbers to stdout. Commands time out after 20 seconds.",
+      "(tickets.json, returns.json, stock.json, sales.json) after each call. " +
+      'For calculations use language "node": plain Node.js (ES module) code that is saved to a file and run with node, ' +
+      "so there is no shell quoting to get wrong. Read files with fs.readFileSync('data/sales.json','utf8'). " +
+      'Use language "bash" only for simple shell commands such as ls data or head -c 400 data/sales.json. ' +
+      "Prices and refunds are integer cents. Print the final numbers to stdout. Runs time out after 20 seconds.",
+    // Every field is required (no optional or nullable keys), so the model cannot
+    // fail validation by leaving one out.
     inputSchema: z.object({
-      command: z.string().min(1).max(4000).describe("The bash command to run."),
+      language: z
+        .enum(["node", "bash"])
+        .describe('"node" for calculations (code is saved to a file and run with node), "bash" for simple shell commands.'),
+      code: z
+        .string()
+        .min(1)
+        .max(8000)
+        .describe("Node.js ES module code when language is node; a shell command when language is bash."),
       purpose: z.string().min(3).max(200).describe("One short line saying what this calculates, shown to the employee."),
     }),
-    execute: async ({ command }) => {
-      const result = await runAdminCommand(command);
+    execute: async ({ language, code }) => {
+      const result = language === "node" ? await runAdminScript(code) : await runAdminCommand(code);
+      // A clean exit that printed NaN/undefined/Infinity is a broken calculation, not a result.
+      if (result.ok && result.exitCode === 0) {
+        const warning = suspiciousOutputWarning(result.stdout);
+        if (warning) {
+          console.warn("[admin-sandbox] suspicious output flagged (NaN/undefined/Infinity)");
+          return { ...result, warning };
+        }
+      }
       // A missing data file is the one failure the agent can fix itself: say exactly that.
       if (
         result.ok &&
