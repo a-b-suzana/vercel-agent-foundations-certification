@@ -1,16 +1,16 @@
 /**
- * This is where the admin chat API route will live.
- *
- * During the workshop you'll wire this up to the workflow in
- * `lib/workflows/admin-chat-flow.ts` using `start()` from `workflow/api` and
- * `createUIMessageStreamResponse` from `ai`. The chat panel in
- * `components/admin-agent-chat.tsx` posts here once you wire it up with `useChat`.
- *
- * Workshop docs: https://ship-sf-agent-foundations-docs.vercel.app/docs/admin-setup
+ * Admin chat endpoint (admin-only). Requires a valid admin session cookie.
+ * The agent itself is wired in a later step; until then this route only
+ * enforces access and says the agent is not connected yet.
  */
+import { requireAdmin } from "@/lib/admin-guard";
 
-export const POST = async () =>
-  new Response(
-    "Not implemented yet — finish the Admin Agent Setup workshop step to enable this route.",
+export async function POST() {
+  const denied = await requireAdmin();
+  if (denied) return denied;
+
+  return Response.json(
+    { success: false, error: { code: "NOT_IMPLEMENTED", message: "The admin agent is not connected yet." } },
     { status: 501 },
   );
+}

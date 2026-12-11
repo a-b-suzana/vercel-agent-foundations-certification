@@ -1,14 +1,15 @@
 /**
- * Shared constants for the demo-grade admin gate.
+ * Admin gate shared by `proxy.ts`, the login/logout actions and the admin API
+ * route.
  *
- * Imported by both `proxy.ts` (cookie check) and `lib/admin-actions.ts`
- * (login/logout server actions) so the password and cookie name live in
- * exactly one place.
- *
- * DEMO ONLY: the password is a hardcoded literal and the cookie value is
- * the password itself. Not suitable for real auth — replace with a random
- * opaque token compared against a server-side allowlist (or a signed
- * value) before shipping anything user-facing.
+ * The password lives in the server-side env var ADMIN_PASSWORD (never in code
+ * or git). After login the browser gets a signed, random session cookie (see
+ * `lib/admin-session.ts`); the password itself is never stored in a cookie.
  */
-export const ADMIN_PASSWORD = "letmeinadminagent";
-export const ADMIN_COOKIE_NAME = "admin_auth";
+export {
+  ADMIN_COOKIE_NAME,
+  ADMIN_SESSION_MAX_AGE,
+  createAdminSessionValue,
+  isValidAdminSession,
+  passwordMatches,
+} from "./admin-session";
