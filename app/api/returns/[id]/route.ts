@@ -8,7 +8,9 @@ import { getRun } from "workflow/api";
 import { WorkflowRunNotFoundError } from "workflow/errors";
 import type { ReturnFlowResult } from "@/lib/workflows/return-flow";
 
-const RUN_ID = /^[A-Za-z0-9_-]{6,128}$/;
+// Run ids look like wrun_ plus 26 characters of Crockford base32 (no I, L, O, U).
+// Anything else cannot be a run, so answer "not found" without asking the store.
+const RUN_ID = /^wrun_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 function problem(status: number, code: string, message: string) {
   return Response.json({ success: false, error: { code, message } }, { status });
