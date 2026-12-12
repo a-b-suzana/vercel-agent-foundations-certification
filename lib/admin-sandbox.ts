@@ -11,7 +11,7 @@
  *
  * Server-only.
  */
-import { Sandbox } from "@vercel/sandbox";
+import { APIError, Sandbox, StreamError } from "@vercel/sandbox";
 import { describeFailure } from "@/lib/admin-output-check";
 
 // Override with ADMIN_SANDBOX_NAME to test against a brand-new sandbox; defaults to the production name.
@@ -85,10 +85,7 @@ export async function runAdminScript(script: string): Promise<BashResult> {
       truncated: out.truncated || err.truncated,
     };
   } catch (error) {
-    console.error(
-      `[admin-sandbox] could not run a script: ${error instanceof Error ? error.name : "unknown error"}`,
-    );
-    return { ok: false, error: "The admin sandbox could not run that script right now." };
+    return sandboxFailure(error, "run that script");
   }
 }
 
@@ -117,11 +114,36 @@ export async function runAdminCommand(cmd: string, cwd?: string): Promise<BashRe
       truncated: out.truncated || err.truncated,
     };
   } catch (error) {
-    console.error(
-      `[admin-sandbox] could not run a command: ${error instanceof Error ? error.name : "unknown error"}`,
-    );
-    return { ok: false, error: "The admin sandbox could not run that command right now." };
+    return sandboxFailure(error, "run that command");
   }
+}
+
+/**
+ * Sandbox trouble that retrying can fix (network, 429, 5xx, a sandbox that is
+ * still starting or was stopped) is rethrown so the workflow retries the step.
+ * Anything else (a bad request, a refused credential) is a permanent failure
+ * and is reported honestly instead of being retried pointlessly.
+ */
+function isTransientSandboxError(error: unknown): boolean {
+  if (error instanceof StreamError) return true; // the sandbox stopped while streaming
+  if (error instanceof APIError) {
+    const status = error.response?.status;
+    return status === undefined || status === 408 || status === 409 || status === 425 || status === 429 || status >= 500;
+  }
+  // fetch/network failures surface as TypeError or errors with a system code
+  if (error instanceof TypeError) return true;
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^(ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE)/.test(code);
+}
+
+function sandboxFailure(error: unknown, what: string): { ok: false; error: string } {
+  const name = error instanceof Error ? error.name : "unknown error";
+  if (isTransientSandboxError(error)) {
+    console.warn(`[admin-sandbox] transient failure, will retry (${name})`);
+    throw error;
+  }
+  console.error(`[admin-sandbox] could not ${what}: ${name}`);
+  return { ok: false, error: `The admin sandbox could not ${what} right now.` };
 }
 
 const DATA_DIR = "data";
@@ -146,41 +168,51 @@ export async function saveDataset(
     await sbx.runCommand({ cmd: "mkdir", args: ["-p", DATA_DIR], timeoutMs: 10_000 });
     await sbx.writeFiles([{ path: `${DATA_DIR}/${safe}.json`, content: Buffer.from(json) }]);
     return { ok: true, path: `${DATA_DIR}/${safe}.json` };
-  } catch {
-    return { ok: false, error: "The data could not be saved to the sandbox." };
+  } catch (error) {
+    const failure = sandboxFailure(error, "save the data");
+    return { ok: false, error: failure.error };
   }
 }
 
-/** Read the memory file. Returns "" if the file is missing (new sandbox). */
+/**
+ * Read the memory file. A missing file is "" (new sandbox). Any other failure
+ * THROWS, so the caller never mistakes a failed read for an empty memory.
+ */
 export async function readMemory(): Promise<string> {
-  try {
-    const sbx = await getAdminSandbox();
-    const buf = await sbx.readFileToBuffer({ path: MEMORY_PATH });
-    return buf ? buf.toString("utf8") : "";
-  } catch {
-    return "";
-  }
+  const sbx = await getAdminSandbox();
+  const buf = await sbx.readFileToBuffer({ path: MEMORY_PATH });
+  return buf ? buf.toString("utf8") : "";
 }
 
-/** Append one note to the memory file, keeping it under the size limit. */
+/** Only this error text means the file is genuinely absent. */
+function isMissingFile(err: unknown): boolean {
+  return err instanceof Error && /ENOENT|no such file|not found/i.test(err.message);
+}
+
+/**
+ * Append one note to the memory file, keeping it under the size limit.
+ * Reads the current file first and never writes over a file it could not read:
+ * a failed read throws and the step is retried, so saved notes are not lost.
+ */
 export async function appendMemory(note: string): Promise<{ ok: true } | { ok: false; error: string }> {
   "use step";
+  const sbx = await getAdminSandbox();
+  let current = "";
   try {
-    const sbx = await getAdminSandbox();
-    const current = (await readMemory()) || "";
-    const line = `- ${note.replace(/\s+/g, " ").trim()}`;
-    let next = `${current.trimEnd()}\n${line}\n`;
-    if (next.length > MEMORY_MAX_CHARS) {
-      // Drop the oldest notes first so the file stays under the limit.
-      const lines = next.split("\n");
-      while (next.length > MEMORY_MAX_CHARS && lines.length > 3) {
-        lines.splice(2, 1);
-        next = lines.join("\n");
-      }
-    }
-    await sbx.writeFiles([{ path: MEMORY_PATH, content: Buffer.from(next) }]);
-    return { ok: true };
-  } catch {
-    return { ok: false, error: "The memory could not be saved right now." };
+    current = await readMemory();
+  } catch (err) {
+    if (!isMissingFile(err)) throw err; // transient: the workflow retries this step
   }
+  const line = `- ${note.replace(/\s+/g, " ").trim()}`;
+  let next = `${current.trimEnd()}\n${line}\n`;
+  if (next.length > MEMORY_MAX_CHARS) {
+    // Drop the oldest notes first so the file stays under the limit.
+    const lines = next.split("\n");
+    while (next.length > MEMORY_MAX_CHARS && lines.length > 3) {
+      lines.splice(2, 1);
+      next = lines.join("\n");
+    }
+  }
+  await sbx.writeFiles([{ path: MEMORY_PATH, content: Buffer.from(next) }]);
+  return { ok: true };
 }

@@ -19,7 +19,9 @@ import { shoppingTools } from "@/lib/tools";
 export async function shoppingChat(messages: UIMessage[]) {
   "use workflow";
 
-  const modelMessages = await convertToModelMessages(messages);
+  // A tool call that never got a result (for example after a stopped answer)
+  // must not break the next turn, so incomplete calls are left out.
+  const modelMessages = await convertToModelMessages(messages, { ignoreIncompleteToolCalls: true });
 
   const agent = new WorkflowAgent({
     model: SHOPPING_MODEL,

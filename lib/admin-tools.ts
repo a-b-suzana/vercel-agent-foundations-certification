@@ -42,6 +42,16 @@ export type AdminToolFailure = {
 
 const DO_NOT_GUESS = "Do not guess or invent figures.";
 
+/** The store allows at most 500 rows per call. Calculations need complete data, so use it by default. */
+const MAX_ROWS = 500;
+
+/** A result that exactly fills the limit may have been cut off: say so, so no count or rate is trusted. */
+function limitNote(count: number, limit: number): string | undefined {
+  return count >= limit
+    ? `This returned the maximum of ${limit} rows, so there may be more. Narrow the date window or filters before relying on a total.`
+    : undefined;
+}
+
 function failure(
   kind: AdminToolFailure["kind"],
   error: string,
@@ -107,6 +117,8 @@ export type SupportTicketsResult =
       from: string;
       to: string;
       tickets: SupportTicketRow[];
+      limit: number;
+      mayHaveMore: boolean;
       note?: string;
     }
   | AdminToolFailure;
@@ -121,6 +133,7 @@ async function getSupportTicketsStep(input: {
   limit: number | null;
 }): Promise<SupportTicketsResult> {
   "use step";
+  const limit = input.limit ?? MAX_ROWS;
   try {
     const { data, meta } = await getBackOfficeSupportTickets({
       from: input.from ?? undefined,
@@ -129,7 +142,7 @@ async function getSupportTicketsStep(input: {
       priority: input.priority ?? undefined,
       category: input.category ?? undefined,
       assignee: input.assignee ?? undefined,
-      limit: input.limit ?? 25,
+      limit,
     });
     const tickets: SupportTicketRow[] = data.map((t: SupportTicket) => ({
       id: t.id,
@@ -150,9 +163,13 @@ async function getSupportTicketsStep(input: {
       from: meta.from,
       to: meta.to,
       tickets,
+      limit,
+      mayHaveMore: tickets.length >= limit,
       ...(tickets.length === 0
         ? { note: "No tickets matched these filters in this window. Say so; do not assume none exist." }
-        : {}),
+        : limitNote(tickets.length, limit)
+          ? { note: limitNote(tickets.length, limit) }
+          : {}),
     };
   } catch (err) {
     return rethrowOrReport(err, "support ticket");
@@ -179,7 +196,7 @@ export type ReturnRow = {
 };
 
 export type ReturnsResult =
-  | { ok: true; count: number; from: string; to: string; returns: ReturnRow[]; note?: string }
+  | { ok: true; count: number; from: string; to: string; returns: ReturnRow[]; limit: number; mayHaveMore: boolean; note?: string }
   | AdminToolFailure;
 
 async function getReturnsHistoryStep(input: {
@@ -190,13 +207,14 @@ async function getReturnsHistoryStep(input: {
   limit: number | null;
 }): Promise<ReturnsResult> {
   "use step";
+  const limit = input.limit ?? MAX_ROWS;
   try {
     const { data, meta } = await getBackOfficeReturns({
       from: input.from ?? undefined,
       to: input.to ?? undefined,
       status: input.status ?? undefined,
       decision: input.decision ?? undefined,
-      limit: input.limit ?? 25,
+      limit,
     });
     // The starter's `Return` type lists older status values; the live back-office
     // API (and the OpenAPI spec) use pending | processing | completed and the
@@ -228,7 +246,13 @@ async function getReturnsHistoryStep(input: {
       from: meta.from,
       to: meta.to,
       returns,
-      ...(returns.length === 0 ? { note: "No returns matched in this window." } : {}),
+      limit,
+      mayHaveMore: returns.length >= limit,
+      ...(returns.length === 0
+        ? { note: "No returns matched in this window." }
+        : limitNote(returns.length, limit)
+          ? { note: limitNote(returns.length, limit) }
+          : {}),
     };
   } catch (err) {
     return rethrowOrReport(err, "returns");
@@ -448,7 +472,7 @@ export const adminTools = {
         .enum(["shipping", "returns", "product_quality", "sizing", "billing", "payment", "account", "other"])
         .nullable(),
       assignee: z.string().min(1).max(60).nullable().describe("Staff username, or null for any."),
-      limit: z.number().int().min(1).max(500).nullable().describe("1 to 500, default 25."),
+      limit: z.number().int().min(1).max(500).nullable().describe("1 to 500. null uses 500 so counts are complete."),
     }),
     execute: async (input) => guarded(() => getSupportTicketsStep(input)),
   }),
@@ -462,7 +486,7 @@ export const adminTools = {
       to: isoDate,
       status: z.enum(["pending", "processing", "completed"]).nullable(),
       decision: z.enum(["approved", "rejected", "needs_info"]).nullable(),
-      limit: z.number().int().min(1).max(500).nullable(),
+      limit: z.number().int().min(1).max(500).nullable().describe("1 to 500. null uses 500 so counts and rates are complete."),
     }),
     execute: async (input) => guarded(() => getReturnsHistoryStep(input)),
   }),

@@ -34,7 +34,13 @@ export async function GET(
     return badRequest("startIndex must be a non-negative whole number.");
   }
 
+  // Only shopping chat runs may be replayed here. A run id from another
+  // workflow (for example an admin chat) is answered as not found.
   const run = getRun(id);
+  const known = await run.exists.catch(() => false);
+  const name = known ? await run.workflowName.catch(() => "") : "";
+  if (!name.includes("shoppingChat")) return badRequest("Chat stream not found.", 404);
+
   const stream = run
     .getReadable({ startIndex: 0 })
     .pipeThrough(createModelCallToUIChunkTransform({ uiStartIndex: startIndex }));

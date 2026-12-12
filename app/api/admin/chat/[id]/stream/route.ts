@@ -33,7 +33,13 @@ export async function GET(
     return bad("startIndex must be a non-negative whole number.");
   }
 
-  const stream = getRun(id)
+  // Only admin chat runs may be replayed here.
+  const run = getRun(id);
+  const known = await run.exists.catch(() => false);
+  const name = known ? await run.workflowName.catch(() => "") : "";
+  if (!name.includes("adminChat")) return bad("Chat stream not found.", 404);
+
+  const stream = run
     .getReadable({ startIndex: 0 })
     .pipeThrough(createModelCallToUIChunkTransform({ uiStartIndex: startIndex }));
 

@@ -31,7 +31,8 @@ export async function adminChat(messages: UIMessage[]) {
   });
 
   const result = await agent.stream({
-    messages: await convertToModelMessages(messages),
+    // Leave out tool calls that never got a result (a stopped or dropped turn).
+    messages: await convertToModelMessages(messages, { ignoreIncompleteToolCalls: true }),
     writable: getWritable<ModelCallStreamPart>(),
     // Admin questions can need several tool calls (fetch, fetch, compute, answer).
     stopWhen: isStepCount(12),
