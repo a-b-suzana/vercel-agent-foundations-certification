@@ -5,6 +5,7 @@
  * a chat run, whose result holds a whole conversation) is answered as not found.
  */
 import { getRun } from "workflow/api";
+import { WorkflowRunNotFoundError } from "workflow/errors";
 import type { ReturnFlowResult } from "@/lib/workflows/return-flow";
 
 const RUN_ID = /^[A-Za-z0-9_-]{6,128}$/;
@@ -44,7 +45,10 @@ export async function GET(
       return Response.json({ success: true, data: { state: "failed" } });
     }
     return Response.json({ success: true, data: { state: "running" } });
-  } catch {
+  } catch (err) {
+    // A run id that does not exist is a normal "not found", not an outage.
+    if (WorkflowRunNotFoundError.is(err)) return problem(404, "NOT_FOUND", "Return not found.");
+    console.error("[returns] status read failed:", err instanceof Error ? `${err.name}: ${err.message}` : "unknown error");
     return problem(502, "UNAVAILABLE", "The return status could not be read right now.");
   }
 }
