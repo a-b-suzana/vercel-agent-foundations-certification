@@ -1,9 +1,6 @@
-export type OrderStatus =
-  | "pending"
-  | "paid"
-  | "shipped"
-  | "delivered"
-  | "cancelled";
+// The store's real order statuses (see its OpenAPI spec). Only "fulfilled"
+// orders can be returned.
+export type OrderStatus = "paid" | "fulfilled" | "cancelled";
 export type ReturnStatus = "pending" | "approved" | "rejected" | "processed";
 export type ReturnDecision = "approved" | "rejected" | null;
 

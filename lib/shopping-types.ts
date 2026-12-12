@@ -8,7 +8,7 @@
 
 export interface ToolFailure {
   ok: false;
-  kind: "not_found" | "invalid_input" | "unavailable";
+  kind: "not_found" | "invalid_input" | "not_eligible" | "unavailable";
   error: string;
   /** Tells the model how to recover. Always includes "do not guess". */
   suggestion: string;
@@ -83,6 +83,23 @@ export interface ProductDetailOk {
   availability: AvailabilityInfo;
 }
 
+/**
+ * A return request that was accepted. The background workflow is running (or
+ * already ran for this order); the chat does not wait for it to finish.
+ */
+export interface ReturnOrderOk {
+  ok: true;
+  /** "filed": a new return run started. "already_in_progress": this order already has one. */
+  status: "filed" | "already_in_progress";
+  orderId: string;
+  /** Id of the background run; the UI uses it to show progress. */
+  runId: string;
+  items: { productId: string; quantity: number }[];
+  reason: string;
+}
+
+export type ReturnOrderResult = ReturnOrderOk | ToolFailure;
+
 export type SearchProductsResult = SearchProductsOk | ToolFailure;
 export type CategoriesResult = CategoriesOk | ToolFailure;
 export type ProductDetailResult = ProductDetailOk | ToolFailure;
@@ -103,6 +120,15 @@ export function isSearchProductsOk(value: unknown): value is SearchProductsOk {
 
 export function isCategoriesOk(value: unknown): value is CategoriesOk {
   return isRecord(value) && value.ok === true && Array.isArray(value.categories);
+}
+
+export function isReturnOrderOk(value: unknown): value is ReturnOrderOk {
+  return (
+    isRecord(value) &&
+    value.ok === true &&
+    typeof value.runId === "string" &&
+    typeof value.orderId === "string"
+  );
 }
 
 export function isProductDetailOk(value: unknown): value is ProductDetailOk {

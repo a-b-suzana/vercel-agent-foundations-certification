@@ -39,6 +39,7 @@ import {
   ToolProgress,
   ToolProblem,
 } from "@/components/chat/product-results";
+import { ReturnOrderResult } from "@/components/chat/return-status";
 import { Button } from "@/components/ui/button";
 import type { UIMessage } from "ai";
 
@@ -94,6 +95,7 @@ function ToolPartView({ part }: { part: ToolPart }) {
     searchProducts: "Searching the catalog",
     getAllCategories: "Checking categories",
     getProductDetails: "Loading product details",
+    returnOrder: "Starting your return",
   };
 
   if (part.state === "input-streaming" || part.state === "input-available") {
@@ -121,6 +123,8 @@ function ToolPartView({ part }: { part: ToolPart }) {
       return <CategoriesResult output={output} />;
     case "getProductDetails":
       return <ProductDetailResult output={output} />;
+    case "returnOrder":
+      return <ReturnOrderResult output={output} />;
     default:
       return null;
   }

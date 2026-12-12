@@ -13,9 +13,13 @@
 import { tool } from "ai";
 import { FatalError } from "workflow";
 import { z } from "zod";
+import { getRun, start } from "workflow/api";
+import { HookConflictError } from "workflow/errors";
+import { returnFlow, returnHookToken } from "@/lib/workflows/return-flow";
 import {
   ApiRequestError,
   getCategories,
+  getOrder,
   getProductById,
   getProductStock,
   getProducts,
@@ -26,12 +30,15 @@ import type {
   CategoriesResult,
   ProductDetailResult,
   ProductSummary,
+  ReturnOrderResult,
   SearchProductsResult,
   ToolFailure,
 } from "@/lib/shopping-types";
 import type { Product } from "@/lib/types";
 
 const DEFAULT_LIMIT = 8;
+/** How many times one return request may be started after earlier attempts failed. */
+const MAX_RETURN_ATTEMPTS = 3;
 const DO_NOT_GUESS = "Do not guess or invent products, prices or stock.";
 
 function failure(
@@ -237,6 +244,158 @@ async function getProductDetailsStep(input: {
 }
 
 // ---------------------------------------------------------------------------
+// returnOrder
+// ---------------------------------------------------------------------------
+
+type ReturnRequest = {
+  orderId: string;
+  reason: string;
+  items: { productId: string; quantity: number }[] | null;
+};
+
+/**
+ * Check the order BEFORE starting anything, so the shopper hears about a bad
+ * order number or an order that cannot be returned right away. The background
+ * workflow checks the order again, because time passes between the two.
+ */
+async function checkReturnRequestStep(
+  input: ReturnRequest,
+): Promise<
+  | { ok: true; items: { productId: string; quantity: number }[] }
+  | ToolFailure
+> {
+  "use step";
+  const orderId = input.orderId.trim();
+  let order;
+  try {
+    order = await getOrder(orderId);
+  } catch (err) {
+    if (err instanceof ApiRequestError && (err.status === 404 || err.status === 400)) {
+      return failure(
+        "not_found",
+        `No order matches "${orderId}".`,
+        "Ask the shopper to check the order number. Do not guess an order number or file anything.",
+      );
+    }
+    if (isTransient(err)) throw err;
+    throw new FatalError("Order lookup failed.");
+  }
+
+  if (order.status !== "fulfilled") {
+    return failure(
+      "not_eligible",
+      `Order ${order.id} cannot be returned because its status is "${order.status}". Only fulfilled orders can be returned.`,
+      "Explain this to the shopper. Do not file a return for this order.",
+    );
+  }
+
+  if (!input.items) {
+    return {
+      ok: true,
+      items: order.items.map((i) => ({ productId: i.productId, quantity: i.quantity })),
+    };
+  }
+
+  const ordered = new Map(order.items.map((i) => [i.productId, i.quantity]));
+  for (const wanted of input.items) {
+    const have = ordered.get(wanted.productId);
+    if (have === undefined || wanted.quantity > have) {
+      const list = order.items.map((i) => `${i.productId} x${i.quantity}`).join(", ");
+      return failure(
+        "invalid_input",
+        `Order ${order.id} does not contain ${wanted.quantity} of "${wanted.productId}". It contains: ${list}.`,
+        "Ask the shopper which of the items actually in the order they want to return.",
+      );
+    }
+  }
+  return { ok: true, items: input.items };
+}
+
+/**
+ * Start the background return run and give back its id. The token makes this
+ * safe to repeat: a second start for the same order and items does not create
+ * a run, it reports the run that already holds the token. That also covers a
+ * retry of this step after its response was lost.
+ */
+async function startReturnStep(input: {
+  orderId: string;
+  reason: string;
+  items: { productId: string; quantity: number }[];
+}): Promise<{ runId: string; duplicate: boolean; earlierFailed?: boolean }> {
+  "use step";
+  const base = returnHookToken(input.orderId, input.items);
+  // Attempt 1 uses the plain token. If the run holding a token FAILED, the
+  // shopper may ask again, so the next attempt number gets a fresh token. A
+  // running or finished run still blocks the request: that is the duplicate
+  // protection.
+  for (let attempt = 1; attempt <= MAX_RETURN_ATTEMPTS; attempt++) {
+    try {
+      const run = await start(
+        returnFlow,
+        [
+          {
+            orderId: input.orderId,
+            items: input.items,
+            reason: input.reason,
+            requestedAt: new Date().toISOString(),
+          },
+        ],
+        {
+          hook: {
+            token: attempt === 1 ? base : `${base}:attempt${attempt}`,
+            // Keeps refusing the same request for a while after the run ends.
+            minRetention: "1 hour",
+          },
+        },
+      );
+      return { runId: run.runId, duplicate: false };
+    } catch (err) {
+      if (!(HookConflictError.is(err) && err.conflictingRunId)) throw err; // retried by the workflow
+      let status: string | undefined;
+      try {
+        status = await getRun(err.conflictingRunId).status;
+      } catch {
+        status = undefined; // unknown: treat the earlier run as in progress
+      }
+      if (status !== "failed" && status !== "cancelled") {
+        return { runId: err.conflictingRunId, duplicate: true };
+      }
+      if (attempt === MAX_RETURN_ATTEMPTS) {
+        return { runId: err.conflictingRunId, duplicate: true, earlierFailed: true };
+      }
+      // Earlier attempt failed: try the next attempt token.
+    }
+  }
+  throw new FatalError("Could not start the return.");
+}
+
+async function returnOrderStep(input: ReturnRequest): Promise<ReturnOrderResult> {
+  const checked = await checkReturnRequestStep(input);
+  if (!checked.ok) return checked;
+  const orderId = input.orderId.trim();
+  const started = await startReturnStep({
+    orderId,
+    reason: input.reason.trim(),
+    items: checked.items,
+  });
+  if (started.earlierFailed) {
+    return failure(
+      "unavailable",
+      "Several attempts to return this order did not complete, so no more attempts can be started for about an hour.",
+      "Tell the shopper plainly. Offer to try again later or to return different items. Do not say a return was filed.",
+    );
+  }
+  return {
+    ok: true,
+    status: started.duplicate ? "already_in_progress" : "filed",
+    orderId,
+    runId: started.runId,
+    items: checked.items,
+    reason: input.reason.trim(),
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Tool definitions
 // ---------------------------------------------------------------------------
 
@@ -307,5 +466,34 @@ export const shoppingTools = {
         .describe("Product id or slug, for example 'hoodie_001' or 'black-crewneck-t-shirt'."),
     }),
     execute: async (input) => guarded(() => getProductDetailsStep(input)),
+  }),
+
+  returnOrder: tool({
+    description:
+      "File a return for an order. Needs the order number and the reason the shopper gave. " +
+      "Looks up the order, then starts the return in the background (customer notice, refund pre-authorization, filing with the store). " +
+      "Returns as soon as the return has started; it does not wait for the store to finish. " +
+      "Only call this once the shopper has given an order number AND a reason. Never invent either. " +
+      "Leave items null to return everything in the order; give items only if the shopper named specific products from that order.",
+    inputSchema: z.object({
+      orderId: z.string().min(1).max(60).describe("The order number the shopper gave, for example '11111'."),
+      reason: z
+        .string()
+        .min(3)
+        .max(500)
+        .describe("Why the shopper is returning it, in their own words, 3 to 500 characters."),
+      items: z
+        .array(
+          z.object({
+            productId: z.string().min(1).max(80).describe("Product id from the order, for example 'hoodie_001'."),
+            quantity: z.number().int().min(1).max(100),
+          }),
+        )
+        .min(1)
+        .max(20)
+        .nullable()
+        .describe("Specific products and quantities to return. null returns every item in the order."),
+    }),
+    execute: async (input) => guarded(() => returnOrderStep(input)),
   }),
 };

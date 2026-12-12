@@ -1,0 +1,50 @@
+/**
+ * Status of a background return run, for the chat's return card.
+ *
+ * Only return runs are readable here: a run id from another workflow (such as
+ * a chat run, whose result holds a whole conversation) is answered as not found.
+ */
+import { getRun } from "workflow/api";
+import type { ReturnFlowResult } from "@/lib/workflows/return-flow";
+
+const RUN_ID = /^[A-Za-z0-9_-]{6,128}$/;
+
+function problem(status: number, code: string, message: string) {
+  return Response.json({ success: false, error: { code, message } }, { status });
+}
+
+export async function GET(
+  _request: Request,
+  { params }: { params: Promise<{ id: string }> },
+) {
+  const { id } = await params;
+  if (!RUN_ID.test(id)) return problem(404, "NOT_FOUND", "Return not found.");
+
+  try {
+    const run = getRun<ReturnFlowResult>(id);
+    if (!(await run.exists)) return problem(404, "NOT_FOUND", "Return not found.");
+    const name = await run.workflowName;
+    if (!name.includes("returnFlow")) return problem(404, "NOT_FOUND", "Return not found.");
+
+    const status = await run.status;
+    if (status === "completed") {
+      const result = await run.returnValue;
+      return Response.json({
+        success: true,
+        data: {
+          state: "completed",
+          orderId: result.orderId,
+          returnId: result.returnId,
+          refundAmountCents: result.refundAmountCents,
+          storeStatus: result.status,
+        },
+      });
+    }
+    if (status === "failed" || status === "cancelled") {
+      return Response.json({ success: true, data: { state: "failed" } });
+    }
+    return Response.json({ success: true, data: { state: "running" } });
+  } catch {
+    return problem(502, "UNAVAILABLE", "The return status could not be read right now.");
+  }
+}
