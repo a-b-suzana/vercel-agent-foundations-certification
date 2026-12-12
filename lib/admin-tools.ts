@@ -172,6 +172,8 @@ export type ReturnRow = {
   reason: string;
   refundAmount: number | null;
   formattedRefund: string | null;
+  /** Summary of the order the return belongs to, when the store includes it. */
+  order: { id: string; status: string; total: number; formattedTotal: string } | null;
   createdAt: string;
   processedAt: string | null;
 };
@@ -209,6 +211,14 @@ async function getReturnsHistoryStep(input: {
       refundAmount: r.refundAmount ?? null,
       formattedRefund:
         r.refundAmount == null ? null : formatPrice(r.refundAmount, "USD"),
+      order: r.order
+        ? {
+            id: r.order.id,
+            status: r.order.status,
+            total: r.order.total,
+            formattedTotal: formatPrice(r.order.total, "USD"),
+          }
+        : null,
       createdAt: r.createdAt,
       processedAt: r.processedAt ?? null,
     }));
@@ -445,7 +455,7 @@ export const adminTools = {
 
   getReturnsHistory: tool({
     description:
-      "List historical returns with their status, decision, items, reason and refund amount, filtered by date window, status, decision and count. " +
+      "List historical returns with their status, decision, items, reason, refund amount and the order they belong to (order id, status, total), filtered by date window, status, decision and count. " +
       "Use for return-rate, refund and returns-history questions. Read-only: this cannot approve or refund anything.",
     inputSchema: z.object({
       from: isoDate,
