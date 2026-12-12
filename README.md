@@ -42,7 +42,7 @@ Both chats run as Vercel Workflows. Model calls and tools are steps that retry t
 
 Recovery: a page refresh, a closed panel or a dropped connection brings back the whole conversation and reconnects to a turn that was still running, so it finishes once and is not started again. A reply that is still running resumes for up to 30 minutes.
 
-Return runs are separate background workflows. Each side effect (customer notice, refund pre-authorization, filing) is its own step, so a retry does not repeat a completed one. A repeated request for the same order and items is refused while its run is active. If a return run failed, the shopper can ask again, and that starts a new run; this can repeat the customer notice and pre-authorization for that new attempt, because the store has no idempotency keys.
+Return runs are separate background workflows. Each side effect (customer notice, refund pre-authorization, filing) is its own step, so a retry does not repeat a completed one. A repeated request for the same order and items is refused while its run is active.
 
 ## Tech stack
 
