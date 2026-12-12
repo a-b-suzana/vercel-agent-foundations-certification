@@ -18,7 +18,7 @@ The storefront itself (products, search, cart, promotions) comes from the starte
 | `getProductDetails` | One product by id or slug, with live availability. |
 | `returnOrder` | Takes an order number and a reason. Checks the order, then starts a **separate background workflow** and confirms to the shopper at once. |
 
-Results are shown as components in the chat (product cards, detail panel, return progress card) with loading, empty and error states. The agent answers only from tool results and redirects unrelated requests back to the store.
+Results are shown as components in the chat (product cards, detail panel, return progress card) with loading, empty and error states. The agent answers only from tool results and redirects unrelated requests back to the store. Both chats have **New chat** and **Previous chats** controls; a failed turn offers **Try again**, except after a return was requested, where a retry would risk filing a second return.
 
 ### Returns workflow
 
@@ -38,7 +38,11 @@ Memory: a file in the same sandbox. It is read at the start of every admin conve
 
 ### Durability
 
-Both chats run as Vercel Workflows. Model calls and tools are steps that retry transient failures (network, 429, 5xx). A page refresh or dropped connection reconnects to the same run's stream instead of starting the work again.
+Both chats run as Vercel Workflows. Model calls and tools are steps that retry transient failures (network, 429, 5xx). Sandbox steps retry transient sandbox failures, and a failed read never overwrites saved memory.
+
+Recovery: a page refresh, a closed panel or a dropped connection brings back the whole conversation and reconnects to a turn that was still running, so it finishes once and is not started again. A reply that is still running resumes for up to 30 minutes.
+
+Return runs are separate background workflows. Each side effect (customer notice, refund pre-authorization, filing) is its own step, so a retry does not repeat a completed one. A repeated request for the same order and items is refused while its run is active. If a return run failed, the shopper can ask again, and that starts a new run; this can repeat the customer notice and pre-authorization for that new attempt, because the store has no idempotency keys.
 
 ## Tech stack
 
@@ -91,7 +95,9 @@ No secret has a `NEXT_PUBLIC_` prefix and none is sent to the browser. Tool resu
 ## Known limits
 
 - On a free AI Gateway account the model allows about **5 requests per minute**, which a single tool-using turn can use up. Wait a minute between questions if you see a "did not reply" message.
-- Each question starts a new run (single-turn requests with the full history). The durable stream holds only the assistant reply, so the question being answered is kept in the browser's session storage to show it again after a refresh.
+- Chat history is kept **in the browser only**, not on the server and not shared across devices. The shopping chat's current conversation is kept in this tab's session storage and its previous chats in local storage (about 10 chats). The admin chat keeps both in session storage only, so they disappear when the tab closes and are cleared on sign-out, because they can contain back-office data. If storage is blocked, the chat still works without history.
+- Each question is still its own workflow run, with the full history sent along. Saved history is capped at 40 messages per chat, and very large back-office results are shortened in the saved copy (the agent can read the full data from its sandbox file).
+- A run older than 30 minutes is not resumed; if an answer takes that long, it is lost on refresh.
 - Returns, pre-authorizations and tickets created against the live store cannot be undone from this app.
 
 ## Project structure
@@ -131,7 +137,7 @@ components/
 | `pnpm build` | Production build |
 | `pnpm start` | Serve the production build |
 
-There is no automated test suite. The agents were checked by running them against the live store (including forced store failures through a local proxy, mid-stream disconnects, and refreshes).
+There is no automated test suite in the repository. The agents were checked by running them against the live store (including forced store failures through a local proxy, mid-stream disconnects, refreshes, stop, a closed mobile panel, and a return card restored after a refresh).
 
 ## Deployment
 

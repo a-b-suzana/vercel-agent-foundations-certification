@@ -4,13 +4,13 @@
  * Storefront shopping chat. Sends messages to the shopping agent, streams the
  * reply, and renders tool results as product components.
  *
- * Recovery: the run id from the server is kept in sessionStorage. After a
- * refresh, the transport reconnects to that run's stream and continues from the
- * last chunk it has, so nothing is duplicated and the work is not started again.
+ * Recovery: the conversation is owned outside React (components/chat/chat-owner.ts)
+ * and kept in browser storage, so a refresh, a closed panel or a dropped
+ * connection brings back the whole conversation, finishes an answer that was
+ * still running exactly once, and keeps context for the next question.
  */
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useChat } from "@ai-sdk/react";
-import { WorkflowChatTransport } from "@ai-sdk/workflow/client";
 import {
   Conversation,
   ConversationContent,
@@ -39,12 +39,13 @@ import {
   ToolProgress,
   ToolProblem,
 } from "@/components/chat/product-results";
+import { PreviousChats } from "@/components/chat/previous-chats";
 import { ReturnOrderResult } from "@/components/chat/return-status";
+import { shopChat } from "@/components/chat/shop-chat";
+import type { ChatSession } from "@/components/chat/chat-owner";
 import { Button } from "@/components/ui/button";
 import type { UIMessage } from "ai";
 
-const RUN_KEY = "shop-chat-run-id";
-const PENDING_KEY = "shop-chat-pending-question";
 const SUGGESTIONS = [
   "Show me everything you sell",
   "What categories do you have?",
@@ -52,41 +53,6 @@ const SUGGESTIONS = [
 ];
 
 type ToolPart = Extract<UIMessage["parts"][number], { type: `tool-${string}` }>;
-
-function getRunId(): string | undefined {
-  try {
-    return window.sessionStorage.getItem(RUN_KEY) ?? undefined;
-  } catch {
-    return undefined; // storage can be blocked; recovery is then best-effort
-  }
-}
-
-function setRunId(id: string | null) {
-  try {
-    if (id) window.sessionStorage.setItem(RUN_KEY, id);
-    else window.sessionStorage.removeItem(RUN_KEY);
-  } catch {
-    // ignore: the chat still works without recovery
-  }
-}
-
-/** The question a run is answering, kept so a refresh shows it next to the reply. */
-function getPendingQuestion(): string | undefined {
-  try {
-    return window.sessionStorage.getItem(PENDING_KEY) ?? undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function setPendingQuestion(text: string | null) {
-  try {
-    if (text) window.sessionStorage.setItem(PENDING_KEY, text);
-    else window.sessionStorage.removeItem(PENDING_KEY);
-  } catch {
-    // ignore: best-effort
-  }
-}
 
 /** Renders one tool part: progress while it runs, then the component or an honest message. */
 function ToolPartView({ part }: { part: ToolPart }) {
@@ -131,57 +97,55 @@ function ToolPartView({ part }: { part: ToolPart }) {
 }
 
 export function AgentChat() {
-  const [input, setInput] = useState("");
-  // Stable across renders so the transport is created once per mount.
-  const transport = useRef<WorkflowChatTransport<UIMessage> | null>(null);
-  if (transport.current === null) {
-    transport.current = new WorkflowChatTransport<UIMessage>({
-      api: "/api/chat",
-      onChatSendMessage: (response) => {
-        const id = response.headers.get("x-workflow-run-id");
-        if (id) setRunId(id);
-      },
-      onChatEnd: () => {
-        setRunId(null);
-        setPendingQuestion(null);
-      },
-      prepareReconnectToStreamRequest: ({ api: _api, ...rest }) => {
-        const runId = getRunId();
-        if (!runId) throw new Error("No chat run to reconnect to.");
-        return { ...rest, api: `/api/chat/${encodeURIComponent(runId)}/stream` };
-      },
-    });
+  const [session, setSession] = useState<ChatSession | null>(null);
+
+  // Storage is read in an effect, not during render, so the server render and
+  // the first client render match.
+  useEffect(() => {
+    setSession(shopChat.openChat());
+  }, []);
+
+  if (!session) {
+    return (
+      <div role="status" aria-live="polite" className="p-4 text-sm text-muted-foreground">
+        Loading chat…
+      </div>
+    );
   }
+  return <ChatBody key={session.chatId} session={session} onSession={setSession} />;
+}
 
-  const resumeOnMount = useMemo(() => Boolean(getRunId()), []);
-  // After a refresh the stream replays only the reply, so show the question that
-  // started it first. Taken once at mount.
-  const restoredQuestion = useMemo(() => (resumeOnMount ? getPendingQuestion() : undefined), [resumeOnMount]);
-
-  const { messages: liveMessages, setMessages, sendMessage, status, stop, error } = useChat({
-    transport: transport.current,
-    resume: resumeOnMount,
-  });
-  const messages: UIMessage[] = restoredQuestion
-    ? [
-        { id: "restored-question", role: "user", parts: [{ type: "text", text: restoredQuestion }] },
-        ...liveMessages,
-      ]
-    : liveMessages;
+function ChatBody({ session, onSession }: { session: ChatSession; onSession: (s: ChatSession) => void }) {
+  const [input, setInput] = useState("");
+  // resume: true reconnects after a refresh. With nothing in flight it does nothing.
+  const { messages, status, error } = useChat({ chat: session.chat, resume: true });
 
   const busy = status === "submitted" || status === "streaming";
+  const resumable = shopChat.hasResumableRun(session);
 
   const send = (text: string) => {
     const trimmed = text.trim();
     if (!trimmed || busy) return;
-    setPendingQuestion(trimmed);
-    sendMessage({ text: trimmed });
+    void session.chat.sendMessage({ text: trimmed });
     setInput("");
   };
 
   const handleSubmit = (message: PromptInputMessage) => {
     send(message.text);
   };
+
+  const lastMessage = messages.at(-1);
+  const lastPart = lastMessage?.parts.at(-1);
+  // The model is deciding what to do next after a finished tool call.
+  const working =
+    status === "streaming" &&
+    lastMessage?.role === "assistant" &&
+    lastPart !== undefined &&
+    lastPart.type.startsWith("tool-") &&
+    (lastPart as { state?: string }).state === "output-available";
+
+  const checkOrderFirst = Boolean(error) && shopChat.lastTurnHadSideEffect(session) && !resumable;
+  const endedWithoutReply = !busy && !error && !resumable && lastMessage?.role === "user";
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -215,21 +179,31 @@ export function AgentChat() {
             </Message>
           ))}
 
-          {status === "submitted" && messages.at(-1)?.role === "user" ? (
-            <ToolProgress label="Thinking" />
-          ) : null}
+          {status === "submitted" && lastMessage?.role === "user" ? <ToolProgress label="Thinking" /> : null}
+          {working ? <ToolProgress label="Working on it" /> : null}
 
-          {error ? (
-            <ToolProblem message="The shopping assistant could not reply. Check your connection and try again." />
+          {error && checkOrderFirst ? (
+            <ToolProblem message="Something went wrong. Check your order before trying again, so a return isn't filed twice." />
+          ) : error ? (
+            <div className="space-y-2">
+              <ToolProblem message="The shopping assistant could not reply. Check your connection and try again." />
+              <Button type="button" size="sm" variant="outline" onClick={() => void shopChat.retryChat(session)}>
+                Try again
+              </Button>
+            </div>
           ) : null}
 
           {/* The gateway can end a turn with no text and no tool output (for example
               when the model call fails). Say so instead of showing nothing. */}
-          {!busy &&
-          !error &&
-          messages.length > 0 &&
-          messages.at(-1)?.role === "user" ? (
-            <ToolProblem message="The shopping assistant did not reply this time. Please send your question again." />
+          {endedWithoutReply ? (
+            <div className="space-y-2">
+              <ToolProblem message="The shopping assistant did not reply this time. Please try again." />
+              {shopChat.lastTurnHadSideEffect(session) ? null : (
+                <Button type="button" size="sm" variant="outline" onClick={() => void shopChat.retryChat(session)}>
+                  Try again
+                </Button>
+              )}
+            </div>
           ) : null}
         </ConversationContent>
         <ConversationScrollButton />
@@ -257,28 +231,29 @@ export function AgentChat() {
             <PromptInputTools />
             <PromptInputSubmit
               status={status}
-              onStop={stop}
+              onStop={() => void shopChat.stopChat(session)}
               disabled={!busy && !input.trim()}
             />
           </PromptInputFooter>
         </PromptInput>
-        {!busy && messages.length > 0 ? (
-          <div className="flex justify-end">
+        <div className="flex items-center justify-between gap-2">
+          <PreviousChats
+            list={shopChat.listPreviousChats}
+            onOpen={(id) => void shopChat.openArchivedChat(id).then(onSession)}
+            note="Product details and stock in old chats may be out of date."
+          />
+          {messages.length > 0 ? (
             <Button
               type="button"
               variant="ghost"
               size="sm"
-              onClick={() => {
-                setRunId(null);
-                setPendingQuestion(null);
-                setMessages([]);
-                window.location.reload();
-              }}
+              disabled={busy}
+              onClick={() => void shopChat.startNewChat().then(onSession)}
             >
-              Start a new chat
+              New chat
             </Button>
-          </div>
-        ) : null}
+          ) : null}
+        </div>
       </div>
     </div>
   );

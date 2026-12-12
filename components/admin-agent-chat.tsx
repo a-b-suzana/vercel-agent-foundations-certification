@@ -4,11 +4,14 @@
  * Admin chat. Streams replies from the admin agent, keeps conversation
  * context, offers starting prompts, and shows each tool call (including
  * sandbox commands and their output) with running and failed states.
- * Reconnects to a run after a refresh, like the storefront chat.
+ *
+ * Recovery: the conversation is owned outside React (components/chat/chat-owner.ts)
+ * and kept in this tab's session storage only (back-office data must not outlive
+ * the tab or a sign-out). A refresh brings the whole conversation back and
+ * finishes an answer that was still running exactly once.
  */
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useChat } from "@ai-sdk/react";
-import { WorkflowChatTransport } from "@ai-sdk/workflow/client";
 import type { UIMessage } from "ai";
 import {
   Conversation,
@@ -32,10 +35,11 @@ import {
 import { Suggestion, Suggestions } from "@/components/ai-elements/suggestion";
 import { ToolActivity, type ToolStatus } from "@/components/chat/tool-activity";
 import { ToolProblem, ToolProgress } from "@/components/chat/product-results";
+import { adminChat } from "@/components/chat/admin-chat";
+import type { ChatSession } from "@/components/chat/chat-owner";
+import { PreviousChats } from "@/components/chat/previous-chats";
 import { Button } from "@/components/ui/button";
 
-const RUN_KEY = "admin-chat-run-id";
-const PENDING_KEY = "admin-chat-pending-question";
 const SUGGESTIONS = [
   "Which products have the highest return rate?",
   "Which low-stock items are also top sellers?",
@@ -49,39 +53,6 @@ type ToolPart = Extract<UIMessage["parts"][number], { type: `tool-${string}` }> 
   errorText?: string;
   state: string;
 };
-
-function getRunId(): string | undefined {
-  try {
-    return window.sessionStorage.getItem(RUN_KEY) ?? undefined;
-  } catch {
-    return undefined;
-  }
-}
-function setRunId(id: string | null) {
-  try {
-    if (id) window.sessionStorage.setItem(RUN_KEY, id);
-    else window.sessionStorage.removeItem(RUN_KEY);
-  } catch {
-    // storage blocked: the chat works, recovery is best-effort
-  }
-}
-
-/** The question a run is answering, kept so a refresh shows it next to the reply. */
-function getPendingQuestion(): string | undefined {
-  try {
-    return window.sessionStorage.getItem(PENDING_KEY) ?? undefined;
-  } catch {
-    return undefined;
-  }
-}
-function setPendingQuestion(text: string | null) {
-  try {
-    if (text) window.sessionStorage.setItem(PENDING_KEY, text);
-    else window.sessionStorage.removeItem(PENDING_KEY);
-  } catch {
-    // storage blocked: best-effort
-  }
-}
 
 function asRecord(v: unknown): Record<string, unknown> | null {
   return typeof v === "object" && v !== null ? (v as Record<string, unknown>) : null;
@@ -139,51 +110,49 @@ function ToolPartView({ part }: { part: ToolPart }) {
 }
 
 export function AdminAgentChat() {
-  const [input, setInput] = useState("");
-  const transport = useRef<WorkflowChatTransport<UIMessage> | null>(null);
-  if (transport.current === null) {
-    transport.current = new WorkflowChatTransport<UIMessage>({
-      api: "/api/admin/chat",
-      onChatSendMessage: (response) => {
-        const id = response.headers.get("x-workflow-run-id");
-        if (id) setRunId(id);
-      },
-      onChatEnd: () => {
-        setRunId(null);
-        setPendingQuestion(null);
-      },
-      prepareReconnectToStreamRequest: ({ api: _api, ...rest }) => {
-        const runId = getRunId();
-        if (!runId) throw new Error("No admin run to reconnect to.");
-        return { ...rest, api: `/api/admin/chat/${encodeURIComponent(runId)}/stream` };
-      },
-    });
-  }
-  const resumeOnMount = useMemo(() => Boolean(getRunId()), []);
-  // After a refresh the stream replays only the reply, so show the question that
-  // started it first. Taken once at mount.
-  const restoredQuestion = useMemo(() => (resumeOnMount ? getPendingQuestion() : undefined), [resumeOnMount]);
+  const [session, setSession] = useState<ChatSession | null>(null);
 
-  const { messages: liveMessages, setMessages, sendMessage, status, stop, error } = useChat({
-    transport: transport.current,
-    resume: resumeOnMount,
-  });
-  const messages: UIMessage[] = restoredQuestion
-    ? [
-        { id: "restored-question", role: "user", parts: [{ type: "text", text: restoredQuestion }] },
-        ...liveMessages,
-      ]
-    : liveMessages;
+  // Storage is read in an effect, not during render, so the server render and
+  // the first client render match.
+  useEffect(() => {
+    setSession(adminChat.openChat());
+  }, []);
+
+  if (!session) {
+    return (
+      <div role="status" aria-live="polite" className="p-4 text-sm text-muted-foreground">
+        Loading chat…
+      </div>
+    );
+  }
+  return <ChatBody key={session.chatId} session={session} onSession={setSession} />;
+}
+
+function ChatBody({ session, onSession }: { session: ChatSession; onSession: (s: ChatSession) => void }) {
+  const [input, setInput] = useState("");
+  // resume: true reconnects after a refresh. With nothing in flight it does nothing.
+  const { messages, status, error } = useChat({ chat: session.chat, resume: true });
+
   const busy = status === "submitted" || status === "streaming";
+  const resumable = adminChat.hasResumableRun(session);
 
   const send = (text: string) => {
     const trimmed = text.trim();
     if (!trimmed || busy) return;
-    setPendingQuestion(trimmed);
-    sendMessage({ text: trimmed });
+    void session.chat.sendMessage({ text: trimmed });
     setInput("");
   };
   const handleSubmit = (message: PromptInputMessage) => send(message.text);
+
+  const lastMessage = messages.at(-1);
+  const lastPart = lastMessage?.parts.at(-1);
+  const working =
+    status === "streaming" &&
+    lastMessage?.role === "assistant" &&
+    lastPart !== undefined &&
+    lastPart.type.startsWith("tool-") &&
+    (lastPart as { state?: string }).state === "output-available";
+  const endedWithoutReply = !busy && !error && !resumable && lastMessage?.role === "user";
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -217,14 +186,23 @@ export function AdminAgentChat() {
             </Message>
           ))}
 
-          {status === "submitted" && messages.at(-1)?.role === "user" ? (
-            <ToolProgress label="Thinking" />
-          ) : null}
+          {status === "submitted" && lastMessage?.role === "user" ? <ToolProgress label="Thinking" /> : null}
+          {working ? <ToolProgress label="Working on it" /> : null}
           {error ? (
-            <ToolProblem message="The admin assistant could not reply. If you were signed out, sign in again and retry." />
+            <div className="space-y-2">
+              <ToolProblem message="The admin assistant could not reply. If you were signed out, sign in again and retry." />
+              <Button type="button" size="sm" variant="outline" onClick={() => void adminChat.retryChat(session)}>
+                Try again
+              </Button>
+            </div>
           ) : null}
-          {!busy && !error && messages.at(-1)?.role === "user" ? (
-            <ToolProblem message="The admin assistant did not reply this time. Please send your question again." />
+          {endedWithoutReply ? (
+            <div className="space-y-2">
+              <ToolProblem message="The admin assistant did not reply this time. Please try again." />
+              <Button type="button" size="sm" variant="outline" onClick={() => void adminChat.retryChat(session)}>
+                Try again
+              </Button>
+            </div>
           ) : null}
         </ConversationContent>
         <ConversationScrollButton />
@@ -250,26 +228,31 @@ export function AdminAgentChat() {
           </PromptInputBody>
           <PromptInputFooter>
             <PromptInputTools />
-            <PromptInputSubmit status={status} onStop={stop} disabled={!busy && !input.trim()} />
+            <PromptInputSubmit
+              status={status}
+              onStop={() => void adminChat.stopChat(session)}
+              disabled={!busy && !input.trim()}
+            />
           </PromptInputFooter>
         </PromptInput>
-        {!busy && messages.length > 0 ? (
-          <div className="flex justify-end">
+        <div className="flex items-center justify-between gap-2">
+          <PreviousChats
+            list={adminChat.listPreviousChats}
+            onOpen={(id) => void adminChat.openArchivedChat(id).then(onSession)}
+            note="Figures in old chats are not live. They are from the time each question was asked."
+          />
+          {messages.length > 0 ? (
             <Button
               type="button"
               variant="ghost"
               size="sm"
-              onClick={() => {
-                setRunId(null);
-                setPendingQuestion(null);
-                setMessages([]);
-                window.location.reload();
-              }}
+              disabled={busy}
+              onClick={() => void adminChat.startNewChat().then(onSession)}
             >
-              Start a new chat
+              New chat
             </Button>
-          </div>
-        ) : null}
+          ) : null}
+        </div>
       </div>
     </div>
   );
