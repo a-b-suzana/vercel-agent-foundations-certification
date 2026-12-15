@@ -25,6 +25,17 @@ export async function getOrCreateCartToken(): Promise<string> {
   return token
 }
 
+/**
+ * The store no longer knows the cart this browser holds (for example the cart
+ * expired). Forget it and start a new one, so adding to the cart works again
+ * instead of failing on every click.
+ */
+export async function replaceCartToken(): Promise<string> {
+  const store = await cookies()
+  store.delete(CART_TOKEN_COOKIE)
+  return getOrCreateCartToken()
+}
+
 export async function clearCartToken(): Promise<void> {
   const store = await cookies()
   store.delete(CART_TOKEN_COOKIE)
