@@ -3,21 +3,26 @@
  * pre-authorize the refund, then file the return with the store.
  *
  * Started by the shopping agent's returnOrder tool as a SEPARATE run, so the
- * chat does not wait for it. The run holds a start hook keyed on the order id,
- * so a duplicate request while this run is active cannot start a second one.
+ * chat does not wait for it. The run holds a start hook keyed on the order id
+ * and items, so a duplicate request cannot start a second return run.
  *
- * Reliable side effects: every action is its own step. A step that finished is
- * read back from the event log and never runs again, so a failure in a later
- * step (for example filing the return) is retried WITHOUT notifying the
- * customer again or pre-authorizing a second refund.
+ * Reliable side effects. The rule is: once the customer notice or the refund
+ * pre-authorization has happened, nothing in this app does it again.
+ *  - Each action is its own step. A step that finished is read back from the
+ *    event log, so a retry of a later step never repeats an earlier one.
+ *  - A transient store problem (network, 429, 5xx) is retried by the step, and
+ *    if it still fails the workflow waits and tries the SAME step again, a few
+ *    rounds, so a short outage costs time, not a failed run.
+ *  - A store rejection (400, 404, 422) ends the run as a normal RESULT with
+ *    state "needs_attention" and a list of what was already done. The run is
+ *    then "completed", so its token stays held and the tool can refuse a repeat
+ *    request and say exactly what already happened.
  *
- * The store has no idempotency keys. If an attempt of the filing step reaches
- * the store but loses its response, the retry first looks for a return it
- * already filed for this order since the request began and reuses it. The
- * pre-authorization endpoint cannot be looked up, so that step relies on the
- * step boundary alone.
+ * The one risk left: if the pre-authorization request reaches the store but its
+ * response is lost, a retry repeats it. The store has no idempotency key and no
+ * way to look up earlier pre-authorizations.
  */
-import { FatalError } from "workflow";
+import { sleep } from "workflow";
 import {
   ApiRequestError,
   createReturn,
@@ -37,19 +42,39 @@ export type ReturnFlowInput = {
   requestedAt: string;
 };
 
-export type ReturnFlowResult = {
-  orderId: string;
-  returnId: string;
-  preauthorizationId: string;
-  refundAmountCents: number;
-  status: string;
-};
+export type ReturnAction = "notified" | "preauthorized" | "filed";
+export type ReturnStepName = "lookup" | "notify" | "preauthorize" | "file";
+
+export type ReturnFlowResult =
+  | {
+      state: "filed";
+      orderId: string;
+      returnId: string;
+      preauthorizationId: string;
+      refundAmountCents: number;
+      status: string;
+    }
+  | {
+      state: "needs_attention";
+      orderId: string;
+      /** What already happened. Never repeated by this app. */
+      completed: ReturnAction[];
+      failedStep: ReturnStepName;
+      /** Why, in words safe to show the shopper. */
+      reason: string;
+      preauthorizationId?: string;
+      refundAmountCents?: number;
+    };
+
+/** How many times the workflow waits and retries a step that kept failing for a transient reason. */
+const TRANSIENT_ROUNDS = 4;
+const TRANSIENT_WAIT = "20s";
 
 /**
  * The start-hook token. The same order with the same items maps to the same
  * token, so a repeated request (a double click, the model calling the tool
- * twice) cannot start a second return. A different set of items from the same
- * order is a different return and gets its own token.
+ * twice, asking again later) cannot start a second return. A different set of
+ * items from the same order is a different return and gets its own token.
  */
 export function returnHookToken(orderId: string, items: ReturnItem[]): string {
   const signature = [...items]
@@ -66,50 +91,50 @@ function isTransient(err: unknown): boolean {
   );
 }
 
-/** Transient errors are retried by the workflow; anything else ends the run. */
-function rethrow(err: unknown, what: string): never {
+/** A step outcome that is either a value or a store rejection to report (never thrown). */
+type StepOutcome<T> = { ok: true; value: T } | { ok: false; reason: string };
+
+/** Transient errors are thrown (the step retries them); a store rejection becomes a reported outcome. */
+function rejected(err: unknown, what: string): { ok: false; reason: string } {
   if (isTransient(err)) throw err;
   const status = err instanceof ApiRequestError ? err.status : "unknown";
-  throw new FatalError(`${what} was refused by the store (status ${status}).`);
+  return { ok: false, reason: `${what} was refused by the store (status ${status}).` };
 }
 
-async function lookupOrderStep(orderId: string): Promise<{ status: string }> {
+async function lookupOrderStep(orderId: string): Promise<StepOutcome<true>> {
   "use step";
   try {
     const order = await getOrder(orderId);
     if (order.status !== "fulfilled") {
-      throw new FatalError(
-        `Order ${orderId} is ${order.status}; only fulfilled orders can be returned.`,
-      );
+      return { ok: false, reason: `Order ${orderId} is ${order.status}; only fulfilled orders can be returned.` };
     }
-    return { status: order.status };
+    return { ok: true, value: true };
   } catch (err) {
-    if (err instanceof FatalError) throw err;
-    rethrow(err, "Order lookup");
+    return rejected(err, "The order lookup");
   }
 }
 
-async function notifyCustomerStep(orderId: string): Promise<{ notified: true }> {
+async function notifyCustomerStep(orderId: string): Promise<StepOutcome<true>> {
   "use step";
   await notifyReturnInProcess(orderId);
-  return { notified: true };
+  return { ok: true, value: true };
 }
 
 async function preauthorizeRefundStep(
   orderId: string,
-): Promise<{ id: string; amountCents: number }> {
+): Promise<StepOutcome<{ id: string; amountCents: number }>> {
   "use step";
   try {
     const auth = await preauthorizeRefund(orderId);
-    return { id: auth.id, amountCents: auth.amount };
+    return { ok: true, value: { id: auth.id, amountCents: auth.amount } };
   } catch (err) {
-    rethrow(err, "Refund pre-authorization");
+    return rejected(err, "The refund pre-authorization");
   }
 }
 
 async function fileReturnStep(
   input: ReturnFlowInput,
-): Promise<{ id: string; status: string }> {
+): Promise<StepOutcome<{ id: string; status: string }>> {
   "use step";
   // If an earlier attempt of THIS step reached the store but lost its
   // response, the return already exists: reuse it instead of filing again.
@@ -126,7 +151,7 @@ async function fileReturnStep(
         Date.parse(r.createdAt) >= since &&
         r.reason === input.reason,
     );
-    if (mine) return { id: mine.id, status: String(mine.status) };
+    if (mine) return { ok: true, value: { id: mine.id, status: String(mine.status) } };
   } catch {
     // The check is a safeguard; if the listing fails, fall through and file.
   }
@@ -137,27 +162,76 @@ async function fileReturnStep(
       items: input.items,
       reason: input.reason,
     });
-    return { id: created.id, status: String(created.status) };
+    return { ok: true, value: { id: created.id, status: String(created.status) } };
   } catch (err) {
-    rethrow(err, "Filing the return");
+    return rejected(err, "Filing the return");
   }
 }
+// A longer retry budget for the step that finishes the return.
+fileReturnStep.maxRetries = 5;
 
-export async function returnFlow(
-  input: ReturnFlowInput,
-): Promise<ReturnFlowResult> {
+/**
+ * Run one step. If it keeps failing for a transient reason even after the
+ * step's own retries, wait and run the SAME step again, a few rounds. Steps
+ * that already completed are never re-run: only the failing one is repeated.
+ */
+async function withRounds<T>(run: () => Promise<StepOutcome<T>>, what: string): Promise<StepOutcome<T>> {
+  let lastError: unknown;
+  for (let round = 1; round <= TRANSIENT_ROUNDS; round++) {
+    try {
+      return await run();
+    } catch (err) {
+      // A step that used up its own retries reaches the workflow as a FatalError
+      // ("exceeded max retries"). Our steps return store rejections as results and
+      // never throw FatalError themselves, so anything thrown here is a transient
+      // problem: wait, then run the same step again.
+      lastError = err;
+      if (round < TRANSIENT_ROUNDS) await sleep(TRANSIENT_WAIT);
+    }
+  }
+  const detail = lastError instanceof Error ? lastError.message : "unknown error";
+  return { ok: false, reason: `${what} could not reach the store after several tries (${detail}).` };
+}
+
+export async function returnFlow(input: ReturnFlowInput): Promise<ReturnFlowResult> {
   "use workflow";
 
-  await lookupOrderStep(input.orderId);
-  await notifyCustomerStep(input.orderId);
-  const auth = await preauthorizeRefundStep(input.orderId);
-  const filed = await fileReturnStep(input);
+  const completed: ReturnAction[] = [];
+  const stop = (
+    failedStep: ReturnStepName,
+    reason: string,
+    extra?: { preauthorizationId: string; refundAmountCents: number },
+  ): ReturnFlowResult => ({
+    state: "needs_attention",
+    orderId: input.orderId,
+    completed: [...completed],
+    failedStep,
+    reason,
+    ...extra,
+  });
+
+  const order = await withRounds(() => lookupOrderStep(input.orderId), "The order lookup");
+  if (!order.ok) return stop("lookup", order.reason);
+
+  const notice = await withRounds(() => notifyCustomerStep(input.orderId), "Telling the customer");
+  if (!notice.ok) return stop("notify", notice.reason);
+  completed.push("notified");
+
+  const auth = await withRounds(() => preauthorizeRefundStep(input.orderId), "The refund pre-authorization");
+  if (!auth.ok) return stop("preauthorize", auth.reason);
+  completed.push("preauthorized");
+  const money = { preauthorizationId: auth.value.id, refundAmountCents: auth.value.amountCents };
+
+  const filed = await withRounds(() => fileReturnStep(input), "Filing the return");
+  if (!filed.ok) return stop("file", filed.reason, money);
+  completed.push("filed");
 
   return {
+    state: "filed",
     orderId: input.orderId,
-    returnId: filed.id,
-    preauthorizationId: auth.id,
-    refundAmountCents: auth.amountCents,
-    status: filed.status,
+    returnId: filed.value.id,
+    preauthorizationId: money.preauthorizationId,
+    refundAmountCents: money.refundAmountCents,
+    status: filed.value.status,
   };
 }

@@ -16,6 +16,13 @@ import { Spinner } from "@/components/ui/spinner";
 type RunState =
   | { state: "running" }
   | { state: "failed" }
+  | {
+      state: "needs_attention";
+      completed: string[];
+      failedStep: string;
+      reason: string;
+      refundAmountCents: number | null;
+    }
   | { state: "unknown" }
   | {
       state: "completed";
@@ -64,6 +71,39 @@ function useReturnRun(runId: string): RunState {
   return run;
 }
 
+const DONE_LABELS: Record<string, string> = {
+  notified: "You were told the return is being processed",
+  preauthorized: "Your refund was pre-authorized",
+  filed: "The return was filed",
+};
+
+/** A return that stopped on purpose: says exactly what happened and what did not. */
+function NeedsAttention({
+  run,
+}: {
+  run: Extract<RunState, { state: "needs_attention" }>;
+}) {
+  return (
+    <div className="space-y-2" role="alert">
+      <ul className="space-y-1">
+        {run.completed.map((action) => (
+          <li key={action} className="flex items-center gap-2">
+            <CheckCircle2 className="size-4 text-green-600" aria-hidden="true" />
+            <span>{DONE_LABELS[action] ?? action}</span>
+          </li>
+        ))}
+      </ul>
+      <ToolProblem
+        message={`${run.reason} ${
+          run.completed.length > 0
+            ? "Nothing further will be done automatically, so nothing is repeated. The store team will follow up."
+            : "Nothing was done, so you can ask again."
+        }`}
+      />
+    </div>
+  );
+}
+
 function Step({ done, label }: { done: boolean; label: string }) {
   return (
     <li className="flex items-center gap-2">
@@ -106,7 +146,9 @@ function ReturnCard({ output }: { output: ReturnOrderOk }) {
       </p>
 
       {run.state === "failed" ? (
-        <ToolProblem message="We could not finish filing this return, and no refund was issued. Please ask again in a little while to retry." />
+        <ToolProblem message="This return stopped unexpectedly, and it is not known how far it got. Nothing further will be done automatically. The store team will need to check it." />
+      ) : run.state === "needs_attention" ? (
+        <NeedsAttention run={run} />
       ) : (
         <ul className="space-y-1" aria-live="polite">
           <Step done label="Return started" />

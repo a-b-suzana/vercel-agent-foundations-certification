@@ -32,6 +32,20 @@ export async function GET(
     const status = await run.status;
     if (status === "completed") {
       const result = await run.returnValue;
+      if (result.state === "needs_attention") {
+        // The run ended on purpose, with a record of what already happened.
+        return Response.json({
+          success: true,
+          data: {
+            state: "needs_attention",
+            orderId: result.orderId,
+            completed: result.completed,
+            failedStep: result.failedStep,
+            reason: result.reason,
+            refundAmountCents: result.refundAmountCents ?? null,
+          },
+        });
+      }
       return Response.json({
         success: true,
         data: {

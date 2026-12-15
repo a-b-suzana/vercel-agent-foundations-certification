@@ -15,7 +15,12 @@ import { FatalError } from "workflow";
 import { z } from "zod";
 import { getRun, start } from "workflow/api";
 import { HookConflictError } from "workflow/errors";
-import { returnFlow, returnHookToken } from "@/lib/workflows/return-flow";
+import {
+  returnFlow,
+  returnHookToken,
+  type ReturnAction,
+  type ReturnFlowResult,
+} from "@/lib/workflows/return-flow";
 import {
   ApiRequestError,
   getCategories,
@@ -311,23 +316,39 @@ async function checkReturnRequestStep(
   return { ok: true, items: input.items };
 }
 
+/** What the tool does after looking at a run that already holds this request's token. */
+type StartOutcome =
+  | { kind: "started"; runId: string }
+  | { kind: "already_requested"; runId: string }
+  | { kind: "refused"; message: string };
+
+const ACTION_WORDS: Record<ReturnAction, string> = {
+  notified: "the customer was told the return is being processed",
+  preauthorized: "the refund was pre-authorized",
+  filed: "the return was filed",
+};
+
 /**
  * Start the background return run and give back its id. The token makes this
  * safe to repeat: a second start for the same order and items does not create
- * a run, it reports the run that already holds the token. That also covers a
- * retry of this step after its response was lost.
+ * a run, it reports the run that already holds the token. The token is kept for
+ * 30 days (the longest the platform allows), so a repeat is refused for that long.
+ *
+ * What a repeat does, by what the earlier run did:
+ *  - still running, or finished and filed: reported as already requested;
+ *  - ended as needs_attention with NOTHING done yet: a new run starts under a
+ *    fresh token (nothing can be repeated, because nothing happened);
+ *  - ended as needs_attention AFTER the notice or the pre-authorization: refused,
+ *    saying what was already done, so neither is ever done twice;
+ *  - failed or cancelled (unexpected): refused, because what it completed is unknown.
  */
 async function startReturnStep(input: {
   orderId: string;
   reason: string;
   items: { productId: string; quantity: number }[];
-}): Promise<{ runId: string; duplicate: boolean; earlierFailed?: boolean }> {
+}): Promise<StartOutcome> {
   "use step";
   const base = returnHookToken(input.orderId, input.items);
-  // Attempt 1 uses the plain token. If the run holding a token FAILED, the
-  // shopper may ask again, so the next attempt number gets a fresh token. A
-  // running or finished run still blocks the request: that is the duplicate
-  // protection.
   for (let attempt = 1; attempt <= MAX_RETURN_ATTEMPTS; attempt++) {
     try {
       const run = await start(
@@ -343,30 +364,53 @@ async function startReturnStep(input: {
         {
           hook: {
             token: attempt === 1 ? base : `${base}:attempt${attempt}`,
-            // Keeps refusing the same request for a while after the run ends.
-            minRetention: "1 hour",
+            minRetention: "30 days",
           },
         },
       );
-      return { runId: run.runId, duplicate: false };
+      return { kind: "started", runId: run.runId };
     } catch (err) {
       if (!(HookConflictError.is(err) && err.conflictingRunId)) throw err; // retried by the workflow
+      const holder = err.conflictingRunId;
+
       let status: string | undefined;
       try {
-        status = await getRun(err.conflictingRunId).status;
+        status = await getRun(holder).status;
       } catch {
-        status = undefined; // unknown: treat the earlier run as in progress
+        status = undefined;
       }
-      if (status !== "failed" && status !== "cancelled") {
-        return { runId: err.conflictingRunId, duplicate: true };
+      if (status === "completed") {
+        let result: ReturnFlowResult | undefined;
+        try {
+          result = await getRun<ReturnFlowResult>(holder).returnValue;
+        } catch {
+          result = undefined;
+        }
+        if (result?.state === "filed") return { kind: "already_requested", runId: holder };
+        if (result?.state === "needs_attention") {
+          if (result.completed.length === 0) continue; // nothing happened: try a fresh token
+          const done = result.completed.map((a) => ACTION_WORDS[a]).join(" and ");
+          return {
+            kind: "refused",
+            message: `An earlier attempt to return this order did not finish. Already done: ${done}. Then: ${result.reason} To avoid doing anything twice, no new attempt can be started. The store team has to follow up.`,
+          };
+        }
+        return { kind: "already_requested", runId: holder }; // finished in a way we cannot read: do not repeat it
       }
-      if (attempt === MAX_RETURN_ATTEMPTS) {
-        return { runId: err.conflictingRunId, duplicate: true, earlierFailed: true };
+      if (status === "failed" || status === "cancelled") {
+        return {
+          kind: "refused",
+          message:
+            "An earlier attempt to return this order stopped unexpectedly, and it is not known which actions had already happened. To avoid doing anything twice, no new attempt can be started. The store team has to follow up.",
+        };
       }
-      // Earlier attempt failed: try the next attempt token.
+      return { kind: "already_requested", runId: holder }; // running, or status unknown
     }
   }
-  throw new FatalError("Could not start the return.");
+  return {
+    kind: "refused",
+    message: "Several earlier attempts to return this order did not start, so no more can be started right now.",
+  };
 }
 
 async function returnOrderStep(input: ReturnRequest): Promise<ReturnOrderResult> {
@@ -378,16 +422,16 @@ async function returnOrderStep(input: ReturnRequest): Promise<ReturnOrderResult>
     reason: input.reason.trim(),
     items: checked.items,
   });
-  if (started.earlierFailed) {
+  if (started.kind === "refused") {
     return failure(
       "unavailable",
-      "Several attempts to return this order did not complete, so no more attempts can be started for about an hour.",
-      "Tell the shopper plainly. Offer to try again later or to return different items. Do not say a return was filed.",
+      started.message,
+      "Tell the shopper this plainly, including what was already done. Do not say a new return was filed, and do not offer to try again.",
     );
   }
   return {
     ok: true,
-    status: started.duplicate ? "already_in_progress" : "filed",
+    status: started.kind === "started" ? "filed" : "already_in_progress",
     orderId,
     runId: started.runId,
     items: checked.items,

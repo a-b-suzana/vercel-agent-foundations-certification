@@ -24,9 +24,13 @@ Results are shown as components in the chat (product cards, detail panel, return
 
 `lib/workflows/return-flow.ts` runs four steps: look up the order, notify the customer, pre-authorize the refund, file the return. Each is its own step, so a failure in a later step is retried **without repeating** the earlier ones. The store has no idempotency keys, so the workflow also guards the side effects itself:
 
-- A start-hook token per order and item set means the same request cannot start a second return run (the shopper is told one is already in progress).
+- A start-hook token per order and item set means the same request cannot start a second return run. The token is kept for 30 days (the platform maximum), so a repeat of the same order and items is refused for that long; the shopper is told a return was already requested.
+- A transient store problem (network, 429, 5xx) is retried by the step, and if it still fails the workflow waits and retries that same step a few more times. Steps that already finished are never run again.
+- A store rejection (400, 404, 422) ends the run as a normal result, `needs_attention`, that lists what had already happened. If nothing had happened yet (for example the order lookup failed), the shopper can ask again and a new run starts. If the customer notice or the refund pre-authorization had already happened, a new attempt is refused and the shopper is told exactly what was done and that the store team has to follow up. The same refusal applies if a run fails or is cancelled unexpectedly, because what it completed is then unknown.
 - Only `fulfilled` orders are accepted (checked before anything is started, and again inside the workflow).
 - The filing step first looks for a return it already filed for this request, so a retry after a lost response reuses it.
+
+So once the customer notice or the refund pre-authorization has happened, this app does not do it again, whether a step is retried, the run stops, or the shopper asks again. **One risk remains:** if the pre-authorization request reaches the store but its response is lost, a retry repeats it. The store offers no idempotency key and no way to look up earlier pre-authorizations. Returns made through this app also do not show up in the store's back-office returns list, so they cannot be used to detect a duplicate.
 
 The customer notification is the starter's `notifyReturnInProcess`, which only logs. No email is sent.
 
@@ -42,7 +46,7 @@ Both chats run as Vercel Workflows. Model calls and tools are steps that retry t
 
 Recovery: a page refresh, a closed panel or a dropped connection brings back the whole conversation and reconnects to a turn that was still running, so it finishes once and is not started again. A reply that is still running resumes for up to 30 minutes.
 
-Return runs are separate background workflows. Each side effect (customer notice, refund pre-authorization, filing) is its own step, so a retry does not repeat a completed one. A repeated request for the same order and items is refused while its run is active.
+Return runs are separate background workflows. Each side effect (customer notice, refund pre-authorization, filing) is its own step, so a retry does not repeat a completed one. A repeated request for the same order and items is refused for 30 days (see Returns workflow).
 
 ## Tech stack
 
